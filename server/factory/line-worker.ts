@@ -74,7 +74,7 @@ export function launch(e: Env, t: TaskRow, st: LineState): boolean {
       }
       const prompt = resume ? RESUME_LINE(t.id) : LAUNCH_LINE(t.id);
       const r = launchWorker(ctx, {
-        taskId: t.id, machineId: p.machine_id!, cwd, launcher, promptText: prompt, model: modelFor(p, line, 'worker'), permissionMode: line.worker.permissionMode,
+        taskId: t.id, machineId: p.machine_id!, cwd, launcher, promptText: prompt, model: modelFor(p, line, 'worker'), permissionMode: line.worker.permissionMode, chrome: line.worker.chrome,
         ...(launcher === 'claude' ? { maxBudgetUsd: HEADLESS_BUDGET_USD, limitMinutes: Math.round(line.worker.limitHours * 60) } : {}),
       }, LINE_ACTOR);
       Object.assign(st, { launcher, jobId: r.jobId, launchedAt: now, mark: eventMark(ctx), needLaunch: undefined, nudged: false, attempts: 0, retryAt: undefined, worktree: cwd });
@@ -108,7 +108,7 @@ export function deliver(e: Env, t: TaskRow, st: LineState): boolean {
         const jobId = createJob(ctx, {
           machineId: p.machine_id!, cwd: worktreeOf(e, t, st), promptText: sid ? tl.text : `${RESUME_LINE(t.id)}\n\n${tl.text}`, title: `${t.id}: ${t.title}`.slice(0, 200),
           options: {
-            launcher: 'claude', taskId: t.id, model: modelFor(p, line, 'worker') ?? undefined, permissionMode: line.worker.permissionMode, maxBudgetUsd: HEADLESS_BUDGET_USD,
+            launcher: 'claude', taskId: t.id, model: modelFor(p, line, 'worker') ?? undefined, permissionMode: line.worker.permissionMode, chrome: line.worker.chrome || undefined, maxBudgetUsd: HEADLESS_BUDGET_USD,
             limitMinutes: Math.round(line.worker.limitHours * 60), ...(sid ? { resumeSessionId: sid } : {}),
           },
         });

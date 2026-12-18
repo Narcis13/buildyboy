@@ -12,7 +12,8 @@ import { CATCH_UP_HOURS, formatStartTime, type LaunchResult, type LaunchScope, t
 import { askDecision, getDecision } from './decisions.ts';
 import { governor } from './governor.ts';
 import { FactoryError, getTask, startTimeArg, updateTask } from './tasks.ts';
-import { projectBlocks, projectRow } from './projects.ts';
+import { listProjectRows, projectBlocks, projectRow } from './projects.ts';
+import { fill, launchDefaults } from './config.ts';
 
 export type LaunchKind = 'worker' | 'coordinator';
 
@@ -24,6 +25,8 @@ interface LaunchBase {
   model?: string | null;
   permissionMode?: string | null;
   maxBudgetUsd?: number | null;
+  /** --chrome; default: Settings → Factory (coordinatorChrome, workerChrome) */
+  chrome?: boolean | null;
 }
 export interface WorkerLaunch extends LaunchBase {
   taskId: string;
@@ -78,17 +81,39 @@ export interface Plan {
   promptNote: string;
 }
 
-/** Everything that can be checked before anything starts. Throws FactoryError. */
-function checkBase(ctx: Ctx, a: LaunchBase, extra: Partial<StoredJobOptions>): { machineName: string; options: StoredJobOptions } {
+/** The project a coordinator works for: the one whose checkout on that machine holds its folder (the deepest), else none. */
+function projectOfFolder(ctx: Ctx, machineId: string, cwd: string): string | null {
+  const p = listProjectRows(ctx)
+    .filter((r) => r.checkout && (!r.machine_id || r.machine_id === machineId) && under(cwd, r.checkout))
+    .sort((x, y) => y.checkout!.length - x.checkout!.length)[0];
+  return p?.name ?? null;
+}
+
+/**
+ * Everything that can be checked before anything starts. Throws FactoryError. What the launch leaves out comes from
+ * Settings → Factory (§11.4): a coordinator's model, --chrome, and the herdr space an hc terminal is shown in, named
+ * after `project` (else the folder's name).
+ */
+function checkBase(ctx: Ctx, a: LaunchBase, kind: LaunchKind, project: string | null, extra: Partial<StoredJobOptions>): { machineName: string; options: StoredJobOptions } {
   const m = ctx.db.get<{ name: string }>('SELECT name FROM machines WHERE id = ? AND revoked = 0', a.machineId);
   if (!m) throw new FactoryError(400, `unknown machine ${a.machineId}`);
   const roots = runnerInfo(ctx, a.machineId)?.allowedRoots ?? [];
   if (roots.length && !roots.some((r) => under(a.cwd, r))) throw new FactoryError(400, `cwd is outside the runner's allowed roots: ${a.cwd}`);
   if (a.promptId != null && !ctx.db.get('SELECT 1 FROM prompts WHERE id = ?', a.promptId)) throw new FactoryError(400, `unknown prompt ${a.promptId}`);
+  const d = launchDefaults(ctx);
+  const launcher = a.launcher ?? 'hc';
+  const name = project ?? a.cwd.split(/[\\/]+/).filter(Boolean).pop() ?? 'factory';
+  const space = fill(d.herdrSpace, { project: name }).replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 80) || name.slice(0, 80);
   let options: StoredJobOptions;
   try {
     options = checkOptions({
-      maxBudgetUsd: a.maxBudgetUsd ?? 5, model: a.model || undefined, permissionMode: a.permissionMode || undefined, launcher: a.launcher ?? 'hc', ...extra,
+      maxBudgetUsd: a.maxBudgetUsd ?? 5,
+      model: a.model || (kind === 'coordinator' ? d.coordinatorModel : null) || undefined,
+      permissionMode: a.permissionMode || undefined,
+      launcher,
+      chrome: a.chrome ?? (kind === 'coordinator' ? d.coordinatorChrome : d.workerChrome),
+      ...(launcher === 'hc' && d.herdrVisible ? { herdrSpace: space } : {}),
+      ...extra,
     });
   } catch (e) {
     return asFactory(e);
@@ -107,7 +132,7 @@ export function planWorker(ctx: Ctx, a: WorkerLaunch, scheduling = false): Plan 
   }
   const blocked = projectBlocks(projectRow(ctx, task.project)); // §12.1: nothing starts in a paused or archived project
   if (blocked) throw new FactoryError(409, blocked);
-  const { machineName, options } = checkBase(ctx, a, { taskId: task.id, ...(a.limitMinutes ? { limitMinutes: a.limitMinutes } : {}) });
+  const { machineName, options } = checkBase(ctx, a, 'worker', projectRow(ctx, task.project)?.name ?? task.project, { taskId: task.id, ...(a.limitMinutes ? { limitMinutes: a.limitMinutes } : {}) });
   const own = a.promptText?.trim() || null;
   const promptId = own ? null : (a.promptId ?? (task.promptId && ctx.db.get('SELECT 1 FROM prompts WHERE id = ?', task.promptId) ? task.promptId : null));
   return {
@@ -127,7 +152,7 @@ function quote(text: string): string {
 }
 
 export function planCoordinator(ctx: Ctx, a: CoordinatorLaunch, actor: string): Plan {
-  const { machineName, options } = checkBase(ctx, a, { role: 'coordonator' });
+  const { machineName, options } = checkBase(ctx, a, 'coordinator', projectOfFolder(ctx, a.machineId, a.cwd), { role: 'coordonator' });
   const own = a.prompt?.trim() || null;
   // the prompt is all a coordinator is told: the owner sees it before approving
   const saved = !own && a.promptId != null ? ctx.db.get<{ rendered: string }>('SELECT rendered FROM prompts WHERE id = ?', a.promptId)?.rendered ?? '' : '';
@@ -186,7 +211,7 @@ function argsKey(kind: LaunchKind, a: WorkerLaunch | CoordinatorLaunch, at: Sche
   const w = a as Partial<WorkerLaunch>;
   const c = a as Partial<CoordinatorLaunch>;
   const norm = [
-    kind, w.taskId ?? null, a.machineId, a.cwd, a.launcher ?? 'hc', a.model || null, a.permissionMode || null, a.maxBudgetUsd ?? 5, a.promptId ?? null,
+    kind, w.taskId ?? null, a.machineId, a.cwd, a.launcher ?? 'hc', a.model || null, a.permissionMode || null, a.maxBudgetUsd ?? 5, a.promptId ?? null, a.chrome ?? null,
     c.prompt?.trim() || null, c.title?.trim() || null,
     // an approved immediate launch does not approve a scheduled one, nor one at another time
     ...(at ? [at.notBefore, at.expiresAt - at.notBefore] : []),
@@ -206,6 +231,8 @@ function approvalQuestion(p: Plan, actor: string, at: Schedule | null): { questi
     `- Launcher: ${o.launcher === 'hc' ? 'interactive claude in a herdr terminal' : `claude -p job, budget $${o.maxBudgetUsd}`}`,
     `- Model: ${o.model ?? 'default'}`,
     `- Permission mode: ${o.permissionMode ?? 'default'}`,
+    `- Chrome: ${o.chrome ? 'yes (--chrome)' : 'no'}`,
+    ...(o.herdrSpace ? [`- Shown in herdr: the space "${o.herdrSpace}"`] : []),
     `- Prompt: ${p.promptNote}`,
     ...(at ? [`- Starts: at the first chance after ${formatStartTime(at.notBefore)}, at the latest by ${formatStartTime(at.expiresAt)} (the server starts it then; nobody is asked again)`] : []),
     '',
@@ -273,7 +300,10 @@ export function agentLaunch(ctx: Ctx, kind: LaunchKind, a: ToolArgs<'tasks_launc
   }
   const jobId = start(ctx, p, actor, approved?.decision_id ?? null);
   if (approved) db.run("UPDATE launch_requests SET status = 'launched', job_id = ?, closed_at = ? WHERE id = ?", jobId, Date.now(), approved.id);
-  return { status: 'launched', kind, jobId, launcher: p.options.launcher ?? 'claude', machineId: p.job.machineId, cwd: p.job.cwd, taskId: p.task?.id ?? null, decisionId: approved?.decision_id ?? null };
+  return {
+    status: 'launched', kind, jobId, launcher: p.options.launcher ?? 'claude', machineId: p.job.machineId, cwd: p.job.cwd, taskId: p.task?.id ?? null, decisionId: approved?.decision_id ?? null,
+    herdrSpace: p.options.herdrSpace ?? null,
+  };
 }
 
 // ---------- scheduled launches (§11.8): kept here, started by server/factory/schedule.ts ----------

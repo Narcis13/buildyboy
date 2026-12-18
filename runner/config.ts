@@ -9,6 +9,8 @@ export interface RunnerConfig {
   claudePath?: string;
   /** herdr's `hc` (default: BUILDYBOY_HC, herdr-core's install, PATH); "off" turns the integration off */
   hcPath?: string;
+  /** the herdr desktop app (default: BUILDYBOY_HERDR_APP, else the one installed beside hc); "off": it never makes spaces or names tabs */
+  herdrAppPath?: string;
   /** how often to report `hc ls` to the server (default 15) */
   hcPollSeconds: number;
   /** extra `--plugin-dir` directories for every job (machine-local, e.g. a dev checkout of the plugin) */
@@ -36,6 +38,7 @@ export function loadConfig(configPath?: string): RunnerConfig {
     concurrency: Math.floor(n(raw.concurrency, 2)),
     claudePath: typeof raw.claudePath === 'string' && raw.claudePath ? raw.claudePath : undefined,
     hcPath: typeof raw.hcPath === 'string' && raw.hcPath ? raw.hcPath : undefined,
+    herdrAppPath: typeof raw.herdrAppPath === 'string' && raw.herdrAppPath ? raw.herdrAppPath : undefined,
     hcPollSeconds: Math.max(1, n(raw.hcPollSeconds, 15)),
     pluginDirs: Array.isArray(raw.pluginDirs) ? raw.pluginDirs.filter((d): d is string => typeof d === 'string' && d.trim() !== '').map((d) => resolve(d)) : [],
     idleExitSeconds: n(raw.idleExitSeconds, 120),

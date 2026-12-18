@@ -2,32 +2,57 @@
 // What is executed: `hc ls --json` (read), `hc run --bg --json …` with a validated argument list, and two checked
 // commands on terminals the factory started: `hc send` and `hc kill`, only for a terminal named `bb-…` whose
 // `hc get <name> --json` says that name and carries the label owner=buildyboy.
+// The desktop app (herdr-app) shows the terminals the factory starts: `hc connect` reads its layout document (read only,
+// works with the window closed); with the window open, `herdr-app do space.new` (focus false), `tab.rename` and
+// `tab.close` of the first tab of a space it just made. Never a bare `herdr-app`: that opens the window.
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
-import { delimiter, extname, join, resolve } from 'node:path';
+import { delimiter, dirname, extname, join, resolve } from 'node:path';
 import type { HcCommand, HcReport } from '../shared/factory.ts';
 import type { Exe } from './claude.ts';
 import { writeFactoryFiles } from './kit/exec.ts';
+import { HERDR_ID_RE } from './options.ts';
 import { checkCwd } from './paths.ts';
 
 const OFF = /^(off|none|false|0)$/i;
 
-/** hc's path: BUILDYBOY_HC, an explicit config path, herdr-core's default Windows install, then PATH. "off" disables it. */
-export function findHc(configured?: string): string | null {
-  const env = process.env.BUILDYBOY_HC;
+const exeName = (name: string) => (process.platform === 'win32' ? `${name}.exe` : name);
+
+/** A program's path: the env override, the configured path, then the defaults. "off" in either disables it. */
+function findProgram(env: string | undefined, configured: string | undefined, defaults: string[]): string | null {
   if (env && OFF.test(env.trim())) return null;
   if (!env && configured && OFF.test(configured.trim())) return null;
-  const candidates = [env, configured];
-  if (process.platform === 'win32' && process.env.LOCALAPPDATA) candidates.push(join(process.env.LOCALAPPDATA, 'Programs', 'herdr-core', 'hc.exe'));
-  for (const dir of (process.env.PATH ?? '').split(delimiter).filter(Boolean)) candidates.push(join(dir, process.platform === 'win32' ? 'hc.exe' : 'hc'));
-  return candidates.find((c): c is string => !!c && existsSync(c)) ?? null;
+  return [env, configured, ...defaults].find((c): c is string => !!c && existsSync(c)) ?? null;
 }
 
-/** The hc command to run; a .mjs/.js script (tests use a fake) goes through node. Null when hc isn't installed. */
+/** A .mjs/.js script (tests use fakes) goes through node. */
+const asExe = (p: string | null): Exe | null =>
+  !p ? null : /^\.(mjs|js|cjs)$/i.test(extname(p)) ? { command: process.execPath, prefix: [resolve(p)] } : { command: p, prefix: [] };
+
+/** hc's path: BUILDYBOY_HC, an explicit config path, herdr-core's default Windows install, then PATH. "off" disables it. */
+export function findHc(configured?: string): string | null {
+  const defaults = (process.env.PATH ?? '').split(delimiter).filter(Boolean).map((d) => join(d, exeName('hc')));
+  if (process.platform === 'win32' && process.env.LOCALAPPDATA) defaults.unshift(join(process.env.LOCALAPPDATA, 'Programs', 'herdr-core', 'hc.exe'));
+  return findProgram(process.env.BUILDYBOY_HC, configured, defaults);
+}
+
+/** The hc command to run. Null when hc isn't installed. */
 export function resolveHc(configured?: string): Exe | null {
-  const p = findHc(configured);
-  if (!p) return null;
-  return /^\.(mjs|js|cjs)$/i.test(extname(p)) ? { command: process.execPath, prefix: [resolve(p)] } : { command: p, prefix: [] };
+  return asExe(findHc(configured));
+}
+
+/**
+ * herdr-app's path: BUILDYBOY_HERDR_APP, "herdrAppPath" in runner.json, else the app of the same install as the hc in
+ * use (`<hc folder>/../herdr-app/`, herdr's Windows layout, or hc's own folder): never one found elsewhere on PATH, which
+ * may drive another core than hc's. "off" disables it.
+ */
+export function findHerdrApp(configured: string | undefined, hcPath: string | null): string | null {
+  const dir = hcPath ? dirname(resolve(hcPath)) : null;
+  return findProgram(process.env.BUILDYBOY_HERDR_APP, configured, dir ? [join(dir, '..', 'herdr-app', exeName('herdr-app')), join(dir, exeName('herdr-app'))] : []);
+}
+
+export function resolveHerdrApp(configured: string | undefined, hcPath: string | null): Exe | null {
+  return asExe(findHerdrApp(configured, hcPath));
 }
 
 export interface HcTerminal {
@@ -79,6 +104,120 @@ export async function runInTerminal(hc: Exe, args: string[]): Promise<{ address:
   const address = s(j.address, 100);
   if (!address) throw new Error(`hc run returned no terminal address: ${out.trim().slice(0, 200)}`);
   return { address, name: s(j.name, 100) };
+}
+
+// ---------- the herdr desktop app: a space per project, a named tab per terminal (§11.4) ----------
+
+export interface HerdrSpace { id: string; name: string }
+
+/** Herdr's layout (core document `herdr-app`) read with `hc connect` `doc.get`: this machine's spaces, window open or not. */
+export function readSpaces(hc: Exe): Promise<HerdrSpace[]> {
+  return new Promise((res, rej) => {
+    const child = execFile(hc.command, [...hc.prefix, 'connect', '--json'], { timeout: 10_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024, shell: false }, (e, stdout, stderr) => {
+      for (const line of String(stdout).split('\n')) {
+        let j: { id?: unknown; result?: { value?: { spaces?: unknown } | null }; error?: { message?: unknown } };
+        try {
+          j = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (j.id !== 1) continue;
+        if (j.error) return rej(new Error(`doc.get: ${String(j.error.message ?? 'error').slice(0, 200)}`));
+        const spaces = j.result?.value?.spaces;
+        return res(Array.isArray(spaces)
+          ? spaces.flatMap((x) => (x && typeof x.id === 'string' && HERDR_ID_RE.test(x.id) && typeof x.name === 'string' ? [{ id: x.id, name: x.name }] : []))
+          : []);
+      }
+      rej(new Error(e ? String(stderr || e.message).trim().slice(0, 300) : 'hc connect: no answer to doc.get'));
+    });
+    child.stdin?.end(`${JSON.stringify({ id: 1, method: 'doc.get', params: { name: 'herdr-app' } })}\n`);
+  });
+}
+
+/** `herdr-app <args>`: its JSON answer; `{error}` (exit 1) throws with herdr-app's message. */
+function app(exe: Exe, args: string[]): Promise<Record<string, unknown>> {
+  return new Promise((res, rej) => {
+    execFile(exe.command, [...exe.prefix, ...args], { timeout: 15_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024, shell: false }, (e, stdout, stderr) => {
+      let j: Record<string, unknown> | null = null;
+      try {
+        j = JSON.parse(String(stdout));
+      } catch {
+        // not JSON: the error below
+      }
+      if (j && typeof j === 'object' && !j.error && !e) return res(j);
+      rej(new Error(String(j?.error ?? (stderr || e?.message || stdout)).trim().slice(0, 300)));
+    });
+  });
+}
+
+/** A herdr-app command, its arguments as one JSON object. */
+export const appDo = (exe: Exe, command: string, args: Record<string, unknown>) => app(exe, ['do', command, JSON.stringify(args)]);
+
+/** Whether the window is open: `herdr-app status` talks to the running window and never opens one. */
+export const windowOpen = (exe: Exe): Promise<boolean> => app(exe, ['status']).then(() => true, () => false);
+
+export type SpaceResult =
+  | { id: string; name: string; created: boolean; firstTab: string | null }
+  | { id: null; name: string; reason: string };
+
+/**
+ * The space named `name`, best effort and never in the way of a launch: found in herdr's layout (window open or not),
+ * else made with the window's `space.new` (focus false: the person stays where they are), else none and why.
+ * `made`: the spaces this runner made, so a second launch within a minute finds one the layout may not list yet.
+ */
+export async function resolveSpace(hc: Exe, exe: Exe | null, name: string, folder: string, made?: Map<string, { id: string; at: number }>): Promise<SpaceResult> {
+  let why: string;
+  try {
+    const spaces = await readSpaces(hc);
+    const s = spaces.find((x) => x.name === name) ?? spaces.find((x) => x.name.toLowerCase() === name.toLowerCase());
+    if (s) return { id: s.id, name: s.name, created: false, firstTab: null };
+    why = `herdr has no space named "${name}"`;
+  } catch (e) {
+    why = `herdr's layout could not be read (${(e as Error).message})`;
+  }
+  const recent = made?.get(name);
+  if (recent && recent.at > Date.now() - 60_000) return { id: recent.id, name, created: false, firstTab: null };
+  if (!exe) return { id: null, name, reason: `${why}, and herdr-app is not installed beside hc to make it` };
+  if (!(await windowOpen(exe))) return { id: null, name, reason: `${why}, and the herdr window is not open to make it` };
+  try {
+    const r = await appDo(exe, 'space.new', { name, folder, focus: false });
+    if (typeof r.space === 'string' && HERDR_ID_RE.test(r.space)) {
+      made?.set(name, { id: r.space, at: Date.now() });
+      return { id: r.space, name, created: true, firstTab: typeof r.tab === 'string' ? r.tab : null };
+    }
+    return { id: null, name, reason: `${why}, and space.new gave no space id` };
+  } catch (e) {
+    return { id: null, name, reason: `${why}, and herdr-app could not make it (${(e as Error).message})` };
+  }
+}
+
+/** The tab of the window that shows `terminal` (`herdr-app ls`), or null. */
+async function tabOf(exe: Exe, terminal: string): Promise<string | null> {
+  const l = await app(exe, ['ls']);
+  for (const sp of Array.isArray(l.spaces) ? l.spaces : []) {
+    for (const tb of Array.isArray(sp?.tabs) ? sp.tabs : []) {
+      if (typeof tb?.id === 'string' && Array.isArray(tb.terminals) && tb.terminals.some((t: { terminal?: unknown }) => t?.terminal === terminal)) return tb.id;
+    }
+  }
+  return null;
+}
+
+/**
+ * Once the window has adopted `terminal` (it does so on its own, from the herdr.space label): its tab gets `tabName`,
+ * and the first tab of a space made for it (`space.new`'s shell) is closed. Focus never moves. Gives up after `tries`
+ * looks a second apart (the window closed, or slow); returns the tab, or null.
+ */
+export async function nameTab(exe: Exe, terminal: string, tabName: string, closeTab: string | null, tries = 15): Promise<string | null> {
+  for (let i = 0; i < tries; i++) {
+    const tab = await tabOf(exe, terminal).catch(() => null);
+    if (tab) {
+      await appDo(exe, 'tab.rename', { id: tab, name: tabName });
+      if (closeTab && closeTab !== tab) await appDo(exe, 'tab.close', { id: closeTab, confirmed: true });
+      return tab;
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  return null;
 }
 
 // ---------- checked commands on the factory's own terminals (§12.4) ----------

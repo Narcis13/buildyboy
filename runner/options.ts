@@ -15,15 +15,23 @@ export interface StoredJobOptions extends JobOptions {
   role?: (typeof JOB_ROLES)[number];
   /** the package the job's cost counts on (BB_TASK) without linking the job to it (the foreman, §12.6) */
   bbTask?: string;
+  /** start claude with --chrome (Claude in Chrome) */
+  chrome?: boolean;
+  /** launcher hc: the herdr-app space, by name, to show the terminal in; the runner finds or makes it (§11.4) */
+  herdrSpace?: string;
 }
 
 /**
  * BB_TASK and BB_ROLE for the started claude (SPEC §11.7, §12.8): a job for a package runs with the package's id and its
  * role (default lucrator), so the hook links its sessions and the plugin's guard knows it is a worker.
  */
-export function jobEnv(o: Pick<StoredJobOptions, 'taskId' | 'bbTask' | 'role'>): Record<string, string> {
+export function jobEnv(o: Pick<StoredJobOptions, 'taskId' | 'bbTask' | 'role'>, herdrSpace?: string | null): Record<string, string> {
   const task = o.taskId ?? o.bbTask;
-  return task && TASK_RE.test(task) ? { BB_TASK: task, BB_ROLE: o.role ?? 'lucrator' } : {};
+  return {
+    ...(task && TASK_RE.test(task) ? { BB_TASK: task, BB_ROLE: o.role ?? 'lucrator' } : {}),
+    // the herdr-app space the terminal shows in: a coordinator puts the workers it starts itself there too
+    ...(herdrSpace && HERDR_ID_RE.test(herdrSpace) ? { BB_HERDR_SPACE: herdrSpace } : {}),
+  };
 }
 
 export const LAUNCHERS = ['claude', 'hc'] as const;
@@ -92,6 +100,10 @@ const TOOL_RE = /^[\w*][\w*().:, -]{0,199}$/;
 const WORKTREE_RE = /^[\w.-]{1,64}$/;
 const TASK_RE = /^[\w.-]{1,64}$/;
 const SESSION_RE = /^[0-9a-zA-Z][0-9a-zA-Z-]{7,63}$/;
+/** a herdr-app space or tab id of this machine's core (never a remote `machine/…` one) */
+export const HERDR_ID_RE = /^[\w:.-]{1,100}$/;
+/** a herdr-app space name: it never goes on a command line (herdr-app gets it as JSON); no control characters */
+export const SPACE_NAME_RE = /^[^\x00-\x1f\x7f]{1,80}$/;
 
 export class OptionError extends Error {}
 
@@ -131,6 +143,7 @@ export function checkOptions(o: unknown): StoredJobOptions {
   if (r.verify !== undefined && (!Array.isArray(r.verify) || r.verify.some((c) => typeof c !== 'string' || c.length > 2000) || r.verify.length > 30)) throw new OptionError('verify must be a list of commands');
   if (r.launcher !== undefined && r.launcher !== '' && !LAUNCHERS.includes(r.launcher as never)) throw new OptionError(`invalid launcher: ${JSON.stringify(r.launcher)}`);
   if (r.role !== undefined && r.role !== '' && !JOB_ROLES.includes(r.role as never)) throw new OptionError(`invalid role: ${JSON.stringify(r.role)}`);
+  if (r.chrome !== undefined && typeof r.chrome !== 'boolean') throw new OptionError('chrome must be true or false');
   const out: StoredJobOptions = {
     model: str(r.model, 'model', MODEL_RE),
     fallbackModel: str(r.fallbackModel, 'fallbackModel', MODEL_RE),
@@ -150,6 +163,8 @@ export function checkOptions(o: unknown): StoredJobOptions {
     taskId: str(r.taskId, 'taskId', TASK_RE),
     role: (r.role || undefined) as StoredJobOptions['role'],
     bbTask: str(r.bbTask, 'bbTask', TASK_RE),
+    chrome: (r.chrome as boolean | undefined) || undefined,
+    herdrSpace: str(typeof r.herdrSpace === 'string' ? r.herdrSpace.trim() : r.herdrSpace, 'herdrSpace', SPACE_NAME_RE),
   };
   for (const k of Object.keys(out) as (keyof StoredJobOptions)[]) if (out[k] === undefined) delete out[k];
   return out;
@@ -174,6 +189,7 @@ export function buildClaudeArgs(raw: unknown, opts: { sessionId: string; title: 
   if (o.fallbackModel) a.push('--fallback-model', o.fallbackModel);
   if (o.effort) a.push('--effort', o.effort);
   if (o.permissionMode) a.push('--permission-mode', o.permissionMode);
+  if (o.chrome) a.push('--chrome');
   if (o.maxTurns) a.push('--max-turns', String(o.maxTurns));
   // the tool flags are variadic, so a fixed flag always follows them
   if (o.allowedTools) a.push('--allowedTools', ...o.allowedTools);
@@ -202,10 +218,15 @@ export const HC_PROMPT_MAX = 24_000;
 /**
  * The validated argument list for `hc run`, which starts an interactive `claude` in a persistent terminal.
  * `program` is the claude executable as argv (absolute path, or node plus a script; never a .cmd shim); `pluginDirs` are extra --plugin-dir paths.
+ * `space`: the herdr-app space id the runner resolved (runner/herdr.ts resolveSpace): the app shows the terminal there,
+ * and the session gets it as BB_HERDR_SPACE.
  */
-export function buildHcRunArgs(raw: unknown, a: { jobId: string; cwd: string; title: string | null; prompt: string; program?: string[]; pluginDirs?: string[] }): string[] {
+export function buildHcRunArgs(
+  raw: unknown, a: { jobId: string; cwd: string; title: string | null; prompt: string; program?: string[]; pluginDirs?: string[]; space?: string | null },
+): string[] {
   const o = checkOptions(raw);
   if (!HC_ID_RE.test(a.jobId)) throw new OptionError('invalid job id');
+  if (a.space && !HERDR_ID_RE.test(a.space)) throw new OptionError(`invalid herdr space id: ${JSON.stringify(a.space)}`);
   const prompt = a.prompt.trim();
   if (!prompt) throw new OptionError('empty prompt');
   if (prompt.length > HC_PROMPT_MAX) throw new OptionError(`prompt is too long for a terminal command line (${prompt.length} > ${HC_PROMPT_MAX} characters); launch it with claude -p`);
@@ -213,11 +234,14 @@ export function buildHcRunArgs(raw: unknown, a: { jobId: string; cwd: string; ti
   const args = ['run', '--bg', '--json', '--name', name, '--cwd', a.cwd, '--label', 'owner=buildyboy'];
   if (o.taskId) args.push('--label', `bb.task=${o.taskId}`);
   if (o.role) args.push('--label', `bb.role=${o.role}`);
-  args.push('--label', `bb.job=${a.jobId}`, '--no-parent', ...(a.program?.length ? a.program : ['claude']));
+  args.push('--label', `bb.job=${a.jobId}`);
+  if (a.space) args.push('--label', `herdr.space=${a.space}`);
+  args.push('--no-parent', ...(a.program?.length ? a.program : ['claude']));
   if (o.model) args.push('--model', o.model);
   if (o.permissionMode) args.push('--permission-mode', o.permissionMode);
+  if (o.chrome) args.push('--chrome');
   // hc has no env option and its terminal may not inherit ours: claude's settings env reaches the session and its hooks
-  const env = jobEnv(o);
+  const env = jobEnv(o, a.space);
   if (Object.keys(env).length) args.push('--settings', JSON.stringify({ env }));
   for (const d of a.pluginDirs ?? []) args.push('--plugin-dir', d);
   args.push('-n', cleanTitle(a.title));
