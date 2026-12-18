@@ -130,6 +130,7 @@ export function readSpaces(hc: Exe): Promise<HerdrSpace[]> {
       }
       rej(new Error(e ? String(stderr || e.message).trim().slice(0, 300) : 'hc connect: no answer to doc.get'));
     });
+    child.stdin?.on('error', () => {}); // hc gone before reading: its exit code says so
     child.stdin?.end(`${JSON.stringify({ id: 1, method: 'doc.get', params: { name: 'herdr-app' } })}\n`);
   });
 }
@@ -180,6 +181,10 @@ export async function resolveSpace(hc: Exe, exe: Exe | null, name: string, folde
   if (!exe) return { id: null, name, reason: `${why}, and herdr-app is not installed beside hc to make it` };
   if (!(await windowOpen(exe))) return { id: null, name, reason: `${why}, and the herdr window is not open to make it` };
   try {
+    // the window's own list too, before making one: the saved layout can lag behind it (or not be readable at all)
+    const shown = await app(exe, ['ls']).then((l) => (Array.isArray(l.spaces) ? l.spaces : []), () => []);
+    const s = shown.find((x) => x?.name === name && typeof x.id === 'string' && HERDR_ID_RE.test(x.id));
+    if (s) return { id: s.id as string, name, created: false, firstTab: null };
     const r = await appDo(exe, 'space.new', { name, folder, focus: false });
     if (typeof r.space === 'string' && HERDR_ID_RE.test(r.space)) {
       made?.set(name, { id: r.space, at: Date.now() });

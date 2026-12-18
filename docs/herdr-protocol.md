@@ -220,14 +220,15 @@ then the defaults below apply.
 | Field | Default | Meaning |
 |---|---|---|
 | `coordinatorModel` | `opus` | model of a coordinator launched without one (`null`: claude's own default) |
-| `coordinatorChrome` | `true` | add `--chrome` to a coordinator |
-| `workerChrome` | `false` | add `--chrome` to a worker |
+| `coordinatorChrome` | `true` | add `--chrome` to an `hc` coordinator |
+| `workerChrome` | `false` | add `--chrome` to an `hc` worker |
 | `herdrVisible` | `true` | label launches so the app shows them |
 | `herdrSpace` | `{project}` | space name; `{project}` is the package's project, or for a coordinator the project whose checkout on that machine holds its cwd, else the cwd's folder name |
 
 `tasks_launch` and `coordinator_launch` take an optional `chrome` boolean that wins over the default; an explicit
 `model` wins over the coordinator default. Their result has `herdrSpace` (the name, or `null`). The approval question
-shows "Chrome" and "Shown in herdr". The conductor's workers (section 6) use their line's `worker.chrome`. Job options
+shows "Chrome" and "Shown in herdr"; the defaults are read again when the approved (or scheduled) launch starts, so a
+change in Settings → Factory meanwhile applies to it. The conductor's workers (section 6) use their line's `worker.chrome`. Job options
 are `chrome` (`--chrome` for `hc` and `claude -p`) and `herdrSpace` (a space name, set only for `hc` launches when
 `herdrVisible`; never on a command line).
 
@@ -239,7 +240,8 @@ Best effort, never blocks a launch, one at a time per runner:
    `{spaces:[{id,name,folder,tabs}]}`. It works with the window closed. The name is matched exactly, then without
    case. Buildyboy never writes this document (`doc.set`): its format belongs to the app.
 2. **Else a space this runner made** under that name in the last minute (the layout may lag).
-3. **Else make one**, only if `herdr-app status` answers (it talks to the running window and never opens one):
+3. **Else make one**, only if `herdr-app status` answers (it talks to the running window and never opens one), and
+   only after `herdr-app ls` does not list the name either (the saved layout can lag behind the window):
    `herdr-app do space.new {"name", "folder": <cwd>, "focus": false}`. It returns `{space, tab, terminal}`; the first
    tab holds a shell. `focus: false` keeps the person where they are. Bare `herdr-app` is never run: it opens the window.
 4. **Else launch without the label.** The job output says `Not shown in the herdr app: <reason>` and the result has

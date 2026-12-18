@@ -603,6 +603,14 @@ describe('the herdr app: a space per project, launch defaults (§11.4)', () => {
     expect(o.argv[o.argv.indexOf('--model') + 1]).toBe('haiku');
     expect(o.argv).not.toContain('--chrome');
 
+    // headless: the model default holds, --chrome is only for interactive agents unless the launch asks
+    const headless = await call('coordinator_launch', { machineId: machine.id, cwd: repoA, launcher: 'claude', title: 'headless' });
+    expect(headless.result).toMatchObject({ status: 'launched', launcher: 'claude', herdrSpace: null });
+    const hj = await job(headless.result.jobId);
+    expect(hj.options).toMatchObject({ launcher: 'claude', model: 'sonnet' });
+    expect(hj.options).not.toHaveProperty('chrome');
+    await waitStatus(headless.result.jobId, 'succeeded', 'failed');
+
     await setLaunch({ coordinatorModel: null });
     const none = await call('coordinator_launch', { machineId: machine.id, cwd: repoA, title: 'no model' });
     expect((await ran(none.result.jobId)).argv).not.toContain('--model');
@@ -627,6 +635,13 @@ describe('the herdr app: a space per project, launch defaults (§11.4)', () => {
         ['tab.rename', { id: tab, name: 'H4' }],
         ['tab.close', { id: 'tbfirst', confirmed: true }],
       ]);
+
+      // a space the window shows but the saved layout does not list yet is used, not made again
+      await setLaunch({ herdrSpace: 'made' });
+      await pkg('H4b');
+      const shownBefore = appRuns().filter((a) => a[1] === 'space.new').length;
+      expect((await ran((await launch('H4b')).id)).labels).toContain('herdr.space=spnew1');
+      expect(appRuns().filter((a) => a[1] === 'space.new')).toHaveLength(shownBefore);
 
       // the window closed: nothing is made, the launch goes on without the label
       process.env.FAKE_APP_CLOSED = '1';

@@ -84,7 +84,7 @@ export function FactoryConfigCard() {
             </Field>
           </div>
           <h3 className="mt-2 font-semibold">Launches</h3>
-          <p className="text-sm text-muted">What an agent starts with when its launch does not say. The conductor's workers follow their line's worker.chrome.</p>
+          <p className="text-sm text-muted">What an agent starts with when its launch does not say. --chrome is for herdr (interactive) launches; the conductor's workers follow their line's worker.chrome.</p>
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Coordinator model" htmlFor="fc-coord-model" hint="For a coordinator launched without one. Empty: claude's own default.">
               <input id="fc-coord-model" className={inputClass} value={launch.coordinatorModel ?? ''} placeholder="claude's default" onChange={(e) => set({ coordinatorModel: e.target.value })} data-testid="fc-coord-model" />

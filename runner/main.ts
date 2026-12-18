@@ -172,7 +172,9 @@ export function startRunner(opts: { configPath?: string; log?: (s: string) => vo
           (e: Error) => log(`job ${job.id}: herdr tab not named: ${e.message}`),
         );
       }
-    })().finally(() => hcLaunching.delete(job.id));
+    })()
+      .catch((e: Error) => fail(`hc launch failed: ${e.message}`))
+      .finally(() => hcLaunching.delete(job.id));
   }
 
   async function onVerify(cmd: { jobId: string; commands: string[]; cwd?: string }) {

@@ -111,7 +111,8 @@ function checkBase(ctx: Ctx, a: LaunchBase, kind: LaunchKind, project: string | 
       model: a.model || (kind === 'coordinator' ? d.coordinatorModel : null) || undefined,
       permissionMode: a.permissionMode || undefined,
       launcher,
-      chrome: a.chrome ?? (kind === 'coordinator' ? d.coordinatorChrome : d.workerChrome),
+      // the --chrome default is for interactive (hc) agents; a claude -p job gets it only when the launch asks
+      chrome: a.chrome ?? (launcher === 'hc' && (kind === 'coordinator' ? d.coordinatorChrome : d.workerChrome)),
       ...(launcher === 'hc' && d.herdrVisible ? { herdrSpace: space } : {}),
       ...extra,
     });
@@ -211,7 +212,9 @@ function argsKey(kind: LaunchKind, a: WorkerLaunch | CoordinatorLaunch, at: Sche
   const w = a as Partial<WorkerLaunch>;
   const c = a as Partial<CoordinatorLaunch>;
   const norm = [
-    kind, w.taskId ?? null, a.machineId, a.cwd, a.launcher ?? 'hc', a.model || null, a.permissionMode || null, a.maxBudgetUsd ?? 5, a.promptId ?? null, a.chrome ?? null,
+    kind, w.taskId ?? null, a.machineId, a.cwd, a.launcher ?? 'hc', a.model || null, a.permissionMode || null, a.maxBudgetUsd ?? 5, a.promptId ?? null,
+    // only when given, so approvals asked before chrome existed keep their key
+    ...(a.chrome != null ? [a.chrome] : []),
     c.prompt?.trim() || null, c.title?.trim() || null,
     // an approved immediate launch does not approve a scheduled one, nor one at another time
     ...(at ? [at.notBefore, at.expiresAt - at.notBefore] : []),
