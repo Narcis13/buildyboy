@@ -7,6 +7,13 @@
 //   hc get <t> --json   -> the terminal of FAKE_HC_TERMINALS whose name or address is <t> (with its labels), else exit 1
 //   hc send [--json] [--if s] <t> <text>, hc kill [--json] <t>
 //                       -> append their argv to FAKE_HC_LOG; send with --if fails (exit 1) when the terminal's status differs
+//   hc connect          -> answers each JSON request on stdin; doc.get of "herdr-app" gives the file named by
+//                          FAKE_HC_SPACES ({"spaces":[{id,name,…}]}), else null
+// The same script stands in for herdr-app (BUILDYBOY_HERDR_APP pointing at it); its argv goes to FAKE_APP_LOG:
+//   herdr-app status    -> the window's state, or (FAKE_APP_CLOSED set) {"error":…} and exit 1, as with no window
+//   herdr-app do <command> <json>
+//                       -> space.new answers {"space":"spnew1","tab":"tbfirst","terminal":"t90"}, the others {"ok":true}
+//   herdr-app ls        -> the space spnew1 with a tab adopt:tb:<t> for every `hc run` of FAKE_HC_LOG labelled herdr.space
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 
 const findTerminal = (t) => {
@@ -19,8 +26,38 @@ const positionals = (args) => args.filter((a, i) => !a.startsWith('--') && !(i >
 const argv = process.argv.slice(2);
 const val = (flag) => (argv.includes(flag) ? argv[argv.indexOf(flag) + 1] : undefined);
 
+const hcLog = () => {
+  const log = process.env.FAKE_HC_LOG;
+  return log && existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+};
+
 if (argv[0] === '--version') {
   console.log('hc 0.0.0 (fake)');
+} else if (argv[0] === 'status' || argv[0] === 'do' || (argv[0] === 'ls' && !argv.includes('--json'))) {
+  // herdr-app
+  if (process.env.FAKE_APP_LOG) appendFileSync(process.env.FAKE_APP_LOG, JSON.stringify(argv) + '\n');
+  if (process.env.FAKE_APP_CLOSED) {
+    console.log(JSON.stringify({ error: 'the herdr window is not open' }));
+    process.exit(1);
+  }
+  if (argv[0] === 'status') console.log(JSON.stringify({ space: null, tab: null, errors: [] }));
+  else if (argv[0] === 'do') console.log(JSON.stringify(argv[1] === 'space.new' ? { space: 'spnew1', tab: 'tbfirst', terminal: 't90' } : { ok: true }));
+  else {
+    // a terminal's address is t<7 + its line in FAKE_HC_LOG>, as `run` below gives it
+    const tabs = hcLog().flatMap((a, i) => (a[0] === 'run' && a.some((x) => x.startsWith('herdr.space=')) ? [{ id: `adopt:tb:t${i + 7}`, name: '', terminals: [{ terminal: `t${i + 7}` }] }] : []));
+    console.log(JSON.stringify({ spaces: [{ id: 'spnew1', name: 'made', tabs: [{ id: 'tbfirst', name: '1', terminals: [{ terminal: 't90' }] }, ...tabs] }] }));
+  }
+} else if (argv[0] === 'connect') {
+  let input = '';
+  process.stdin.on('data', (d) => (input += d));
+  process.stdin.on('end', () => {
+    for (const line of input.split('\n').filter(Boolean)) {
+      const q = JSON.parse(line);
+      const file = process.env.FAKE_HC_SPACES;
+      const value = q.method === 'doc.get' && q.params?.name === 'herdr-app' && file && existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null;
+      console.log(JSON.stringify({ id: q.id, jsonrpc: '2.0', result: { value, version: 1 } }));
+    }
+  });
 } else if (argv[0] === 'ls') {
   const file = process.env.FAKE_HC_TERMINALS;
   const terminals = file && existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : [];

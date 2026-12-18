@@ -42,7 +42,7 @@ turns the integration off. `bb doctor` reports whether `hc` was found.
 
 ### The commands it runs
 
-The runner executes exactly these, each as an argv with no shell:
+The runner executes exactly these hc commands (and the herdr-app ones below), each as an argv with no shell:
 
 | Command | When | Timeout |
 |---|---|---|
@@ -51,6 +51,9 @@ The runner executes exactly these, each as an argv with no shell:
 | `hc get <name> --json` | before every `send` and `kill`: the check below | 15 s |
 | `hc send --json [--if idle\|working] <name> <line>` | a `{type: 'hc', op: 'send'}` command (runner 0.2.0+, SPEC §12.4) | 60 s |
 | `hc kill --json <name>` | a `{type: 'hc', op: 'kill'}` command, and the kit's `cleanup` step | 30 s |
+| `hc connect` (`doc.get herdr-app`) | before an `hc` launch shown in the herdr app (section 8) | |
+
+`herdr-app` commands (`status`, `do space.new`, `ls`, `do tab.rename`, `do tab.close`) are also run for launches; see section 8.
 
 **Only its own terminals.** `send` and `kill` act on a terminal only when all of these hold, else the command is
 refused with the reason and nothing runs: the name matches `^bb-[a-z0-9_-]{1,29}$` (the names the runner gives:
@@ -112,7 +115,8 @@ From the package page (`LaunchTask`), `POST /api/tasks/:id/launch`:
    ```
    hc run --bg --json --name bb-<task> --cwd <dir> --label owner=buildyboy --label bb.task=<id> … claude …
    ```
-   `claude` is resolved to its real executable (never a `.cmd` shim); hc passes arguments through unchanged.
+   `claude` is resolved to its real executable (never a `.cmd` shim); hc passes arguments through unchanged. Unless
+   herdr visibility is off, a `--label herdr.space=<id>` is added so the herdr app shows the terminal (section 8).
 5. On success the job ends `succeeded` with `{ launcher: 'hc', terminal, name }`. A launch that fails before any
    terminal or session exists hands the package back to its earlier status.
 
@@ -196,3 +200,89 @@ the terminals it starts the same name and labels, so the runner can still `send`
 | `HC_TERMINAL_ID` | set by herdr in its terminals | forwarded by the hook; links session ↔ terminal |
 | `BB_TASK`, `BB_ROLE` | worker / gate env | links sessions to a package and a cost role |
 | `~/.config/herdr-core/config.toml` | herdr | herdr's own settings (`notes`, `shell`, `draft_wait`, `wait_timeout`) |
+| `herdrAppPath` | `~/.buildyboy/runner.json` | path to `herdr-app`, or `off` (section 8) |
+| `BUILDYBOY_HERDR_APP` | runner env | overrides `herdrAppPath`; `off` disables |
+| `factory_launch` | server setting (Settings → Factory) | launch defaults: coordinator model, `--chrome`, herdr space (section 8) |
+| `BB_HERDR_SPACE` | session env, set by the runner | id of the herdr space the terminal was labelled with |
+
+## 8. Showing terminals in the herdr app
+
+The herdr desktop app (`herdr-app`) lists only terminals that have a pane or the label `herdr.space=<id>`. Terminals
+started with `hc run` and no such label run hidden, so launches now carry it. The code is `resolveSpace` in
+`runner/herdr.ts`, `buildHcRunArgs` in `runner/options.ts` and `startInTerminal` in `runner/main.ts`.
+
+### Launch defaults
+
+Settings → Factory stores them in the server setting `factory_launch` (`FactoryLaunchDefaults`, `shared/factory.ts`;
+applied in `server/factory/launch.ts`). `GET /api/factory/config` includes `launch` only once it has been saved; until
+then the defaults below apply.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `coordinatorModel` | `opus` | model of a coordinator launched without one (`null`: claude's own default) |
+| `coordinatorChrome` | `true` | add `--chrome` to an `hc` coordinator |
+| `workerChrome` | `false` | add `--chrome` to an `hc` worker |
+| `herdrVisible` | `true` | label launches so the app shows them |
+| `herdrSpace` | `{project}` | space name; `{project}` is the package's project, or for a coordinator the project whose checkout on that machine holds its cwd, else the cwd's folder name |
+
+`tasks_launch` and `coordinator_launch` take an optional `chrome` boolean that wins over the default; an explicit
+`model` wins over the coordinator default. Their result has `herdrSpace` (the name, or `null`). The approval question
+shows "Chrome" and "Shown in herdr"; the defaults are read again when the approved (or scheduled) launch starts, so a
+change in Settings → Factory meanwhile applies to it. The conductor's workers (section 6) use their line's `worker.chrome`. Job options
+are `chrome` (`--chrome` for `hc` and `claude -p`) and `herdrSpace` (a space name, set only for `hc` launches when
+`herdrVisible`; never on a command line).
+
+### Finding or making the space
+
+Best effort, never blocks a launch, one at a time per runner:
+
+1. **Read the layout.** `hc connect` with `{"id":1,"method":"doc.get","params":{"name":"herdr-app"}}` returns
+   `{spaces:[{id,name,folder,tabs}]}`. It works with the window closed. The name is matched exactly, then without
+   case. Buildyboy never writes this document (`doc.set`): its format belongs to the app.
+2. **Else a space this runner made** under that name in the last minute (the layout may lag).
+3. **Else make one**, only if `herdr-app status` answers (it talks to the running window and never opens one), and
+   only after `herdr-app ls` does not list the name either (the saved layout can lag behind the window):
+   `herdr-app do space.new {"name", "folder": <cwd>, "focus": false}`. It returns `{space, tab, terminal}`; the first
+   tab holds a shell. `focus: false` keeps the person where they are. Bare `herdr-app` is never run: it opens the window.
+4. **Else launch without the label.** The job output says `Not shown in the herdr app: <reason>` and the result has
+   `herdr: {space: null, spaceName, reason}`. On success the output says `Shown in the herdr space "<name>".` and the
+   result has `herdr: {space: <id>, spaceName}`.
+
+With an id, `hc run` gets `--label herdr.space=<id>` (after `--label bb.job=…`, before `--no-parent`) and the session
+gets `BB_HERDR_SPACE=<id>` through claude's `--settings {"env":{…}}`, next to `BB_TASK` and `BB_ROLE` when present.
+Ids must match `^[\w:.-]{1,100}$`, so a remote `<machine>/…` id is refused. `--chrome` goes after `--permission-mode`.
+
+### After the launch
+
+Only with a space and `herdr-app`: the runner polls `herdr-app ls` (up to 15 s) until the window has adopted the
+terminal, then renames its tab (`tab.rename`) to the package id or, for a coordinator, its title. If the runner just
+made the space, it then closes that space's first (shell) tab with `tab.close {confirmed:true}`. Focus never moves.
+
+### Finding `herdr-app`
+
+In order: `BUILDYBOY_HERDR_APP`, then `herdrAppPath` in `~/.buildyboy/runner.json`, then the app of the same install as
+the `hc` in use (`<hc folder>/../herdr-app/herdr-app.exe`, herdr's Windows layout, or `hc`'s own folder). Never one
+elsewhere on `PATH`: it may drive another core. `off` disables it; spaces are then only found, never made, and tabs
+are not named.
+
+### A coordinator's own workers
+
+A coordinator that starts workers itself with `hc run` can show them in its space:
+`hc run --label herdr.space=$BB_HERDR_SPACE …` (PowerShell: `$env:BB_HERDR_SPACE`). The checked `hc send` and `hc kill`
+of section 2 still refuse terminals without `owner=buildyboy` and a `bb-…` name; that is unchanged, by design.
+
+### Caveats
+
+- Launches keep `--no-parent`. Buildyboy adds no `--keep`, but adoption by the app turns on core keep. On Windows a
+  kept program that is lost comes back inside PowerShell from its second resume on, so a lost coordinator comes back as
+  a shell, not claude.
+- Closing a space or tab in the app ends its terminals.
+- After an unattended reboot (session 0, SPEC §11.8) the window is not open. The space is still found from the core
+  document if it exists; otherwise the launch goes on without the label. That the app adopts labelled terminals when
+  the window next opens is expected, but was not verified.
+
+### Next steps (not done)
+
+- Replace the runner's `hc ls` polling with `hc events`.
+- A herdr mod for a factory panel.
+- The arond coordinator labelling its own workers.

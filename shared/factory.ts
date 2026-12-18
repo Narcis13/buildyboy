@@ -233,9 +233,29 @@ export interface RepoFactoryConfig {
   cleanup: string[];
 }
 
+/**
+ * How the factory starts agents (Settings → Factory, SPEC §11.4): the defaults of a launch that names none, and where the
+ * herdr desktop app shows a terminal started with launcher hc.
+ */
+export interface FactoryLaunchDefaults {
+  /** a coordinator's model when the launch names none (null: claude's own default) */
+  coordinatorModel: string | null;
+  /** coordinators start with --chrome */
+  coordinatorChrome: boolean;
+  /** workers start with --chrome (tasks_launch and the PWA; the conductor's follow their line's worker.chrome) */
+  workerChrome: boolean;
+  /** show hc terminals in the herdr app, in a space per project */
+  herdrVisible: boolean;
+  /** the space's name; {project} is the project's name (a coordinator: the project whose checkout holds its folder, else the folder's name) */
+  herdrSpace: string;
+}
+export const LAUNCH_DEFAULTS: FactoryLaunchDefaults = { coordinatorModel: 'opus', coordinatorChrome: true, workerChrome: false, herdrVisible: true, herdrSpace: '{project}' };
+
 export interface FactoryConfig {
   maxRounds: number;
   repos: RepoFactoryConfig[];
+  /** left out until saved once: LAUNCH_DEFAULTS apply */
+  launch?: FactoryLaunchDefaults;
 }
 
 // ---------- projects (§12.1) ----------
@@ -790,7 +810,11 @@ export interface AgentTokenView {
 
 /** The answer of tasks_launch and coordinator_launch. `scheduled` only with notBefore (§11.8). */
 export type LaunchResult =
-  | { status: 'launched'; kind: 'worker' | 'coordinator'; jobId: string; launcher: 'hc' | 'claude'; machineId: string; cwd: string; taskId: string | null; decisionId: string | null }
+  | {
+    status: 'launched'; kind: 'worker' | 'coordinator'; jobId: string; launcher: 'hc' | 'claude'; machineId: string; cwd: string; taskId: string | null; decisionId: string | null;
+    /** the herdr-app space (by name) the runner shows the terminal in, or null; the job's result says whether it could */
+    herdrSpace: string | null;
+  }
   | { status: 'scheduled'; kind: 'worker' | 'coordinator'; scheduleId: string; notBefore: number; expiresAt: number; taskId: string | null; decisionId: string | null }
   | { status: 'pending_approval' | 'refused'; kind: 'worker' | 'coordinator'; decisionId: string; answer: string | null; reason: string };
 
@@ -944,8 +968,9 @@ const launchArgs = {
   machineId: z.string().trim().min(1).max(100).describe('The machine whose runner starts it (machines_list)'),
   cwd: z.string().trim().min(1).max(1000).describe("Working directory on that machine, inside the runner's allowed roots"),
   launcher: z.enum(['hc', 'claude']).optional().describe('hc (default): interactive claude in a herdr terminal; claude: a headless claude -p job'),
-  model: z.string().max(100).optional(),
+  model: z.string().max(100).optional().describe("claude's model (default: a coordinator gets Settings → Factory's coordinator model)"),
   permissionMode: z.string().max(40).optional().describe('default, acceptEdits, plan, auto, dontAsk or bypassPermissions'),
+  chrome: z.boolean().optional().describe('Start claude with --chrome (Claude in Chrome); default: Settings → Factory, per coordinator or worker'),
   maxBudgetUsd: z.number().positive().max(1000).optional().describe('Budget for a claude -p job (default 5)'),
   promptId: z.number().int().positive().optional().describe('A saved prompt to start it with'),
   notBefore: startTime.optional().describe(

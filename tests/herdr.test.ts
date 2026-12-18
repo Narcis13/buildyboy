@@ -10,9 +10,10 @@ import { createAgentToken } from '../server/factory/agent.ts';
 import { createJob } from '../server/jobs/core.ts';
 import { terminalViews } from '../server/routes/herdr.ts';
 import { startRunner, type Runner } from '../runner/main.ts';
-import { findHc, resolveHc } from '../runner/herdr.ts';
+import { findHc, findHerdrApp, resolveHc } from '../runner/herdr.ts';
 import { buildHcRunArgs, checkOptions, hcTerminalName } from '../runner/options.ts';
-import type { TerminalView } from '../shared/factory.ts';
+import { createProject, projectRow } from '../server/factory/projects.ts';
+import { LAUNCH_DEFAULTS, type FactoryConfig, type FactoryLaunchDefaults, type TerminalView } from '../shared/factory.ts';
 
 const FAKE_HC = resolve('fixtures/fake-hc.mjs');
 const FAKE_CLAUDE = resolve('fixtures/fake-claude.mjs');
@@ -480,6 +481,185 @@ describe('agents launching workers and coordinators', () => {
   });
 });
 
+describe('the herdr app: a space per project, launch defaults (§11.4)', () => {
+  let token: { id: string; token: string };
+  let spaces: string;
+  let appLog: string;
+  const call = async (tool: string, body: unknown = {}) => {
+    const r = await fetch(`${srv.url}/api/agent/${tool}`, { method: 'POST', headers: { authorization: `Bearer ${token.token}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const j = (await r.json()) as { result?: any; error?: string };
+    return { status: r.status, result: j.result, error: j.error };
+  };
+  const launch = (id: string, body: Record<string, unknown> = {}) => web.post(`/api/tasks/${id}/launch`, { machineId: machine.id, cwd: repoA, launcher: 'hc', ...body });
+  const setSpaces = (list: { id: string; name: string }[]) => writeFileSync(spaces, JSON.stringify({ spaces: list.map((s) => ({ folder: repoA, tabs: [], ...s })) }));
+  const setLaunch = async (launch: Partial<FactoryLaunchDefaults>) => {
+    const c = await web.get<FactoryConfig>('/api/factory/config');
+    const saved = await web.put<FactoryConfig>('/api/factory/config', { maxRounds: c.maxRounds, repos: c.repos, launch: { ...LAUNCH_DEFAULTS, ...launch } });
+    expect(saved.launch).toEqual({ ...LAUNCH_DEFAULTS, ...launch });
+  };
+  const appRuns = (): string[][] => {
+    try {
+      return readFileSync(appLog, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    } catch {
+      return [];
+    }
+  };
+  /** the last `hc run` and the job it started */
+  const ran = async (jobId: string) => {
+    const j = await waitStatus(jobId, 'succeeded', 'failed');
+    expect(j.status).toBe('succeeded');
+    const argv = hcRuns().filter((a) => a[0] === 'run').at(-1)!;
+    const labels = argv.filter((_, i) => argv[i - 1] === '--label');
+    const env = argv.includes('--settings') ? JSON.parse(argv[argv.indexOf('--settings') + 1]).env : {};
+    return { j, argv, labels, env, out: (await output(jobId)).join('\n') };
+  };
+  const pkg = (id: string) => newTask(id, { project: 'hspace' });
+  const projectName = async (taskId: string) => projectRow(srv.ctx, (await task(taskId)).project)!.name;
+
+  beforeAll(async () => {
+    spaces = join(tmp, 'hc-spaces.json');
+    appLog = join(tmp, 'app-runs.jsonl');
+    process.env.FAKE_HC_SPACES = spaces;
+    process.env.FAKE_APP_LOG = appLog;
+    createProject(srv.ctx, { key: 'hspace', name: 'Herdr Space', repo: 'hspace' }, 'test');
+    token = createAgentToken(srv.ctx, 'herdr-app');
+    await web.put(`/api/agent-tokens/${token.id}`, { launch: 'all', launchApproval: false });
+    // the governor allows a start (an earlier test may have left usage high)
+    await fetch(`${srv.url}/api/statusline`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${machine.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ session_id: 'gov-launch', rate_limits: { five_hour: { used_percentage: 1, resets_at: Math.floor(Date.now() / 1000) + 3600 } } }),
+    });
+  });
+  afterAll(() => {
+    for (const k of ['FAKE_HC_SPACES', 'FAKE_APP_LOG', 'FAKE_APP_CLOSED', 'BUILDYBOY_HERDR_APP']) delete process.env[k];
+  });
+
+  it('shows a worker in its project\'s space: the label, BB_HERDR_SPACE for the session, and the result says so', async () => {
+    await pkg('H1');
+    const name = await projectName('H1');
+    setSpaces([{ id: 'sp-other', name: 'other' }, { id: 'sp-h1', name }]);
+    const { id } = await launch('H1');
+    const { j, argv, labels, env, out } = await ran(id);
+    expect(j.options).toMatchObject({ herdrSpace: name });
+    expect(labels).toEqual(['owner=buildyboy', 'bb.task=H1', `bb.job=${id}`, 'herdr.space=sp-h1']);
+    expect(argv.indexOf('--label')).toBeLessThan(argv.indexOf('--no-parent'));
+    expect(env).toEqual({ BB_TASK: 'H1', BB_ROLE: 'lucrator', BB_HERDR_SPACE: 'sp-h1' });
+    expect(argv).not.toContain('--chrome'); // workers: off by default
+    expect(j.result).toMatchObject({ launcher: 'hc', herdr: { space: 'sp-h1', spaceName: name } });
+    expect(out).toContain(`Shown in the herdr space "${name}"`);
+  });
+
+  it('launches without the label when no space resolves, and says why', async () => {
+    await pkg('H2');
+    setSpaces([{ id: 'sp-other', name: 'other' }]);
+    process.env.BUILDYBOY_HERDR_APP = 'off';
+    try {
+      const { j, labels, env, out } = await ran((await launch('H2')).id);
+      expect(labels.some((l) => l.startsWith('herdr.space='))).toBe(false);
+      expect(env).not.toHaveProperty('BB_HERDR_SPACE');
+      expect(j.result.herdr).toMatchObject({ space: null, reason: expect.stringMatching(/no space named .*herdr-app is not installed/) });
+      expect(out).toContain('Not shown in the herdr app');
+    } finally {
+      delete process.env.BUILDYBOY_HERDR_APP;
+    }
+  });
+
+  it('has no space at all when visibility is off; --chrome when the default or the launch asks for it', async () => {
+    await pkg('H3');
+    setSpaces([{ id: 'sp-h3', name: await projectName('H3') }]);
+    await setLaunch({ herdrVisible: false, workerChrome: true });
+    try {
+      const { j, argv, labels, out } = await ran((await launch('H3')).id);
+      expect(j.options).not.toHaveProperty('herdrSpace');
+      expect(labels.some((l) => l.startsWith('herdr.space='))).toBe(false);
+      expect(j.result.herdr).toBeNull();
+      expect(out).not.toContain('herdr space');
+      expect(argv).toContain('--chrome');
+      expect(argv.indexOf('--chrome')).toBeLessThan(argv.indexOf('-n'));
+      // an agent's own chrome: false wins over the default
+      await pkg('H3b');
+      const r = await call('tasks_launch', { taskId: 'H3b', machineId: machine.id, cwd: repoA, chrome: false });
+      expect(r.result).toMatchObject({ status: 'launched', herdrSpace: null });
+      expect((await ran(r.result.jobId)).argv).not.toContain('--chrome');
+    } finally {
+      await setLaunch({});
+    }
+  });
+
+  it('a coordinator gets the configured model and --chrome unless the launch names them, and its space for its own workers', async () => {
+    setSpaces([{ id: 'sp-repo', name: 'repo-a' }]); // no project holds repoA: the space is named after the folder
+    await setLaunch({ coordinatorModel: 'sonnet' });
+    const r = await call('coordinator_launch', { machineId: machine.id, cwd: repoA });
+    expect(r.result).toMatchObject({ status: 'launched', kind: 'coordinator', herdrSpace: 'repo-a' });
+    const { argv, labels, env } = await ran(r.result.jobId);
+    expect(argv[argv.indexOf('--model') + 1]).toBe('sonnet');
+    expect(argv).toContain('--chrome');
+    expect(labels).toContain('herdr.space=sp-repo');
+    expect(env).toEqual({ BB_HERDR_SPACE: 'sp-repo' });
+
+    const own = await call('coordinator_launch', { machineId: machine.id, cwd: repoA, model: 'haiku', chrome: false, title: 'own flags' });
+    const o = await ran(own.result.jobId);
+    expect(o.argv[o.argv.indexOf('--model') + 1]).toBe('haiku');
+    expect(o.argv).not.toContain('--chrome');
+
+    // headless: the model default holds, --chrome is only for interactive agents unless the launch asks
+    const headless = await call('coordinator_launch', { machineId: machine.id, cwd: repoA, launcher: 'claude', title: 'headless' });
+    expect(headless.result).toMatchObject({ status: 'launched', launcher: 'claude', herdrSpace: null });
+    const hj = await job(headless.result.jobId);
+    expect(hj.options).toMatchObject({ launcher: 'claude', model: 'sonnet' });
+    expect(hj.options).not.toHaveProperty('chrome');
+    await waitStatus(headless.result.jobId, 'succeeded', 'failed');
+
+    await setLaunch({ coordinatorModel: null });
+    const none = await call('coordinator_launch', { machineId: machine.id, cwd: repoA, title: 'no model' });
+    expect((await ran(none.result.jobId)).argv).not.toContain('--model');
+    await setLaunch({});
+  });
+
+  it('with the window open, makes the missing space (focus false), names the tab and closes the new space\'s shell tab', async () => {
+    await pkg('H4');
+    setSpaces([]);
+    process.env.BUILDYBOY_HERDR_APP = FAKE_HC;
+    try {
+      const { labels, env, j } = await ran((await launch('H4')).id);
+      expect(labels).toContain('herdr.space=spnew1');
+      expect(env.BB_HERDR_SPACE).toBe('spnew1');
+      const made = appRuns().find((a) => a[0] === 'do' && a[1] === 'space.new')!;
+      expect(JSON.parse(made[2])).toEqual({ name: await projectName('H4'), folder: realpathSync.native(repoA), focus: false });
+      const tab = `adopt:tb:${j.result.terminal}`;
+      await waitFor(() => appRuns().some((a) => a[1] === 'tab.close'), 'the shell tab to close');
+      const dos = appRuns().filter((a) => a[0] === 'do').map((a) => [a[1], JSON.parse(a[2])]);
+      expect(dos).toEqual([
+        ['space.new', expect.anything()],
+        ['tab.rename', { id: tab, name: 'H4' }],
+        ['tab.close', { id: 'tbfirst', confirmed: true }],
+      ]);
+
+      // a space the window shows but the saved layout does not list yet is used, not made again
+      await setLaunch({ herdrSpace: 'made' });
+      await pkg('H4b');
+      const shownBefore = appRuns().filter((a) => a[1] === 'space.new').length;
+      expect((await ran((await launch('H4b')).id)).labels).toContain('herdr.space=spnew1');
+      expect(appRuns().filter((a) => a[1] === 'space.new')).toHaveLength(shownBefore);
+
+      // the window closed: nothing is made, the launch goes on without the label
+      process.env.FAKE_APP_CLOSED = '1';
+      await setLaunch({ herdrSpace: '{project} (closed)' });
+      await pkg('H5');
+      const before = appRuns().filter((a) => a[0] === 'do').length;
+      const c = await ran((await launch('H5')).id);
+      expect(c.labels.some((l) => l.startsWith('herdr.space='))).toBe(false);
+      expect(c.j.result.herdr).toMatchObject({ space: null, spaceName: `${await projectName('H5')} (closed)`, reason: expect.stringMatching(/window is not open/) });
+      expect(appRuns().filter((a) => a[0] === 'do')).toHaveLength(before);
+    } finally {
+      delete process.env.BUILDYBOY_HERDR_APP;
+      delete process.env.FAKE_APP_CLOSED;
+      await setLaunch({});
+    }
+  });
+});
+
 describe('options and argv', () => {
   it('builds a coordinator terminal: its own name and a role label', () => {
     expect(checkOptions({ maxBudgetUsd: 1, role: 'coordonator' })).toEqual({ maxBudgetUsd: 1, role: 'coordonator' });
@@ -521,6 +701,34 @@ describe('options and argv', () => {
     expect(() => buildHcRunArgs(o, { jobId: 'j', cwd: '/w', title: null, prompt: '   ' })).toThrow(/empty prompt/);
     expect(() => buildHcRunArgs(o, { jobId: 'j', cwd: '/w', title: null, prompt: 'x'.repeat(30_000) })).toThrow(/too long/);
     expect(() => buildHcRunArgs({ maxBudgetUsd: 1, model: 'x;y' }, { jobId: 'j', cwd: '/w', title: null, prompt: 'x' })).toThrow(/invalid model/);
+  });
+
+  it('puts the terminal in a herdr space and starts claude with --chrome only when asked, with checked values', () => {
+    const a = buildHcRunArgs({ maxBudgetUsd: 1, launcher: 'hc', taskId: 'T5', chrome: true, herdrSpace: 'repo a' }, { jobId: 'j', cwd: '/w', title: 'T5', prompt: 'x', program: ['/bin/claude'], space: 'sp12ab' });
+    expect(a).toEqual([
+      'run', '--bg', '--json', '--name', 'bb-t5', '--cwd', '/w', '--label', 'owner=buildyboy', '--label', 'bb.task=T5', '--label', 'bb.job=j', '--label', 'herdr.space=sp12ab', '--no-parent',
+      '/bin/claude', '--chrome', '--settings', '{"env":{"BB_TASK":"T5","BB_ROLE":"lucrator","BB_HERDR_SPACE":"sp12ab"}}', '-n', 'T5', 'x',
+    ]);
+    // the space name alone puts nothing on the command line: the runner resolves it to an id first
+    const plain = buildHcRunArgs({ maxBudgetUsd: 1, launcher: 'hc', herdrSpace: 'repo a' }, { jobId: 'j', cwd: '/w', title: null, prompt: 'x', program: ['/bin/claude'] });
+    expect(plain.join(' ')).not.toMatch(/herdr|chrome|repo a/);
+    // a remote id (machine/…) or anything else that could read as more than an id is refused
+    for (const space of ['vps/sp1', 'sp 1', '-x=y', 'a'.repeat(101)]) expect(() => buildHcRunArgs({ maxBudgetUsd: 1 }, { jobId: 'j', cwd: '/w', title: null, prompt: 'x', space })).toThrow(/space id/);
+    expect(() => checkOptions({ maxBudgetUsd: 1, chrome: 'yes' })).toThrow(/chrome/);
+    expect(() => checkOptions({ maxBudgetUsd: 1, herdrSpace: 'a\nb' })).toThrow(/herdrSpace/);
+    expect(checkOptions({ maxBudgetUsd: 1, chrome: false, herdrSpace: '  ' })).toEqual({ maxBudgetUsd: 1 });
+  });
+
+  it('finds herdr-app only through BUILDYBOY_HERDR_APP, runner.json, or beside the hc in use', () => {
+    expect(findHerdrApp(undefined, FAKE_HC)).toBeNull(); // no herdr-app next to the fake hc, whatever PATH holds
+    expect(findHerdrApp(FAKE_HC, FAKE_HC)).toBe(FAKE_HC);
+    expect(findHerdrApp('off', FAKE_HC)).toBeNull();
+    process.env.BUILDYBOY_HERDR_APP = 'off';
+    try {
+      expect(findHerdrApp(FAKE_HC, FAKE_HC)).toBeNull();
+    } finally {
+      delete process.env.BUILDYBOY_HERDR_APP;
+    }
   });
 
   it('finds hc through BUILDYBOY_HC, can be switched off, and runs a script through node', () => {

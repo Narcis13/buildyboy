@@ -13,8 +13,8 @@ import { makeApi, readSSE, type Api } from './api.ts';
 import { resolveClaude, type Exe } from './claude.ts';
 import { loadConfig, type RunnerConfig } from './config.ts';
 import { startJob, type RunningJob } from './job.ts';
-import { listTerminals, resolveHc, runHcCommand, runInTerminal } from './herdr.ts';
-import { buildClaudeArgs, buildHcRunArgs, checkOptions, type StoredJobOptions } from './options.ts';
+import { findHc, listTerminals, nameTab, resolveHc, resolveHerdrApp, resolveSpace, runHcCommand, runInTerminal, type SpaceResult } from './herdr.ts';
+import { buildClaudeArgs, buildHcRunArgs, checkOptions, cleanTitle, type StoredJobOptions } from './options.ts';
 import type { GateCommand, HcCommand, HcReport, LineCommand, LineReport } from '../shared/factory.ts';
 import { readLine, runGate } from './gate.ts';
 import { checkCwd, pathKey, repoRoot } from './paths.ts';
@@ -59,6 +59,9 @@ export function startRunner(opts: { configPath?: string; log?: (s: string) => vo
   const places = new Map<string, string>();
   /** hc launches in flight, so a re-sent job isn't started twice */
   const hcLaunching = new Set<string>();
+  /** herdr spaces are resolved one at a time (two launches never both make one); those this runner made, by name */
+  let spaceTurn: Promise<unknown> = Promise.resolve();
+  const spacesMade = new Map<string, { id: string; at: number }>();
   const verifiable = new Map<string, Set<string>>();
   /** gates in flight (id -> abort), and recently seen gate ids so a re-sent command isn't started twice */
   const gates = new Map<string, { ac: AbortController; done: Promise<unknown> }>();
@@ -123,27 +126,55 @@ export function startRunner(opts: { configPath?: string; log?: (s: string) => vo
   /** launcher "hc": start an interactive claude in a herdr terminal (argv only, no shell) and report where it went. */
   function startInTerminal(job: JobView, cwd: string, fail: (reason: string) => void) {
     if (hcLaunching.has(job.id)) return;
-    let args: string[];
+    const hc = resolveHc(cfg.hcPath);
+    if (!hc) return fail('herdr (hc) is not installed on this machine; set "hcPath" in runner.json or launch with claude -p');
+    if (typeof job.promptText !== 'string' || !job.promptText.trim()) return fail('empty prompt');
+    const prompt = job.promptText;
+    let o: StoredJobOptions;
+    const argsFor = (space: string | null) => buildHcRunArgs(o, { jobId: job.id, cwd, title: job.title, prompt, program: claudeArgv(), pluginDirs: cfg.pluginDirs, space });
     try {
-      const hc = resolveHc(cfg.hcPath);
-      if (!hc) return fail('herdr (hc) is not installed on this machine; set "hcPath" in runner.json or launch with claude -p');
-      if (typeof job.promptText !== 'string' || !job.promptText.trim()) return fail('empty prompt');
-      args = buildHcRunArgs(checkOptions(job.options), { jobId: job.id, cwd, title: job.title, prompt: job.promptText, program: claudeArgv(), pluginDirs: cfg.pluginDirs });
-      hcLaunching.add(job.id);
-      void runInTerminal(hc, args).then(
-        (t) => {
-          log(`job ${job.id}: started in herdr terminal ${t.address}${t.name ? ` (${t.name})` : ''}`);
-          places.set(job.id, cwd);
-          void report(job.id, [
-            { type: 'output', lines: [`Started in herdr terminal ${t.address}${t.name ? ` (${t.name})` : ''} in ${cwd}`] },
-            { type: 'status', status: 'succeeded', exitCode: 0, result: { launcher: 'hc', terminal: t.address, name: t.name } },
-          ]);
-        },
-        (e: Error) => fail(`hc run failed: ${e.message}`),
-      ).finally(() => hcLaunching.delete(job.id));
+      o = checkOptions(job.options);
+      argsFor(null); // every check before anything runs
     } catch (e) {
-      fail((e as Error).message);
+      return fail((e as Error).message);
     }
+    hcLaunching.add(job.id);
+    void (async () => {
+      // the herdr-app space to show it in (§11.4): best effort, never in the way of the launch
+      const app = resolveHerdrApp(cfg.herdrAppPath, findHc(cfg.hcPath));
+      let space: SpaceResult | null = null;
+      if (o.herdrSpace) {
+        const turn = spaceTurn.then(() => resolveSpace(hc, app, o.herdrSpace!, cwd, spacesMade));
+        spaceTurn = turn.catch(() => undefined);
+        space = await turn.catch((e: Error) => ({ id: null, name: o.herdrSpace!, reason: e.message }));
+      }
+      let t: { address: string; name: string | null };
+      try {
+        t = await runInTerminal(hc, argsFor(space?.id ?? null));
+      } catch (e) {
+        return fail(`hc run failed: ${(e as Error).message}`);
+      }
+      const where = `herdr terminal ${t.address}${t.name ? ` (${t.name})` : ''}`;
+      const shown = !space ? null : space.id !== null ? `Shown in the herdr space "${space.name}".` : `Not shown in the herdr app: ${space.reason}.`;
+      log(`job ${job.id}: started in ${where}${shown ? `; ${shown}` : ''}`);
+      places.set(job.id, cwd);
+      void report(job.id, [
+        { type: 'output', lines: [`Started in ${where} in ${cwd}`, ...(shown ? [shown] : [])] },
+        {
+          type: 'status', status: 'succeeded', exitCode: 0,
+          result: { launcher: 'hc', terminal: t.address, name: t.name, herdr: space && (space.id !== null ? { space: space.id, spaceName: space.name } : { space: null, spaceName: space.name, reason: space.reason }) },
+        },
+      ]);
+      if (space?.id && app) {
+        const tabName = (o.taskId ?? cleanTitle(job.title)).slice(0, 40);
+        void nameTab(app, t.address, tabName, space.created ? space.firstTab : null).then(
+          (tab) => log(`job ${job.id}: ${tab ? `herdr tab ${tab} named "${tabName}"` : 'the herdr window did not show the terminal; its tab keeps no name'}`),
+          (e: Error) => log(`job ${job.id}: herdr tab not named: ${e.message}`),
+        );
+      }
+    })()
+      .catch((e: Error) => fail(`hc launch failed: ${e.message}`))
+      .finally(() => hcLaunching.delete(job.id));
   }
 
   async function onVerify(cmd: { jobId: string; commands: string[]; cwd?: string }) {

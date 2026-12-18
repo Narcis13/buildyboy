@@ -38,6 +38,8 @@ It complements Claude Code's built-in Remote Control (which drives one interacti
 the multi-machine overview, history, approvals hub, factory and analytics. See [SPEC.md](SPEC.md) for the full design and
 [docs/claude-code-notes.md](docs/claude-code-notes.md) for the Claude Code behaviors it relies on. How Buildyboy and herdr
 terminals work together (the factory's coordinator, workers and launches) is in [docs/herdr-protocol.md](docs/herdr-protocol.md).
+Terminals started with `hc` show up in the herdr desktop app, in a space per project (Settings → Factory sets the launch
+defaults: space name, coordinator model, `--chrome`); the protocol page explains how the space is found or made.
 
 ```
  dev machine(s)                                         WSL host (public)
