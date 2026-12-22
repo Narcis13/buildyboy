@@ -3,6 +3,7 @@ import { startTestServer, type TestServer, type WebClient } from './helpers.ts';
 import { simulate } from '../scripts/simulate.ts';
 import { S1, S2, S3 } from '../fixtures/scenario.ts';
 import { createMachine } from '../server/auth.ts';
+import { recomputeTokens } from '../server/ingest/derive.ts';
 import type { SessionDetail, SessionSummary, TimelinePage } from '../shared/types.ts';
 
 let srv: TestServer;
@@ -40,6 +41,8 @@ describe('ingestion of the fixture scenario', () => {
     const d = await web.get<SessionDetail>(`/api/sessions/${S1}`);
     expect(d.costUsd).toBeCloseTo(0.4213, 3);
     expect(d.tokens.cacheRead).toBeGreaterThan(0);
+    // Sonnet 5.6 runs with a 1M window: 20 400 tokens in the last request
+    expect(d.contextPct).toBe(2);
     const side = await web.get<any>(`/api/sessions/${S1}/side`);
     expect(side.subagents).toHaveLength(1);
     expect(side.subagents[0]).toMatchObject({ agentId: 'agent-fx-review', status: 'done', description: 'Review the limiter for edge cases' });
@@ -84,6 +87,26 @@ describe('ingestion of the fixture scenario', () => {
     const raw = (await web.get<TimelinePage>(`/api/sessions/${S3}/timeline`)).items.filter((i) => i.kind === 'raw');
     expect(raw).toHaveLength(before + 1);
     expect(raw.some((i) => i.id === 'old-unparsed')).toBe(true);
+  });
+});
+
+describe('estimates from the transcript', () => {
+  it('counts each request once, with its 1-hour cache writes, on the model\'s own prices and window', async () => {
+    const { db } = srv.ctx;
+    const env = { v: 1, ts: Date.now(), env: {}, event: { session_id: 'est-1', hook_event_name: 'SessionStart', model: 'claude-opus-5-6' } };
+    await fetch(`${srv.url}/api/ingest`, { method: 'POST', headers: { authorization: `Bearer ${tokens.A.token}`, 'content-type': 'application/json' }, body: JSON.stringify({ envelopes: [env] }) });
+    const usage = JSON.stringify({
+      input_tokens: 1000, output_tokens: 9000, cache_read_input_tokens: 200_000, cache_creation_input_tokens: 40_000,
+      cache_creation: { ephemeral_5m_input_tokens: 10_000, ephemeral_1h_input_tokens: 30_000 },
+    });
+    // two transcript lines (content blocks) of one request repeat its usage
+    for (const uuid of ['est-a', 'est-b']) {
+      db.run("INSERT INTO messages (uuid, session_id, kind, ts, model, api_message_id, content_json, usage_json, is_sidechain) VALUES (?, 'est-1', 'text', ?, 'claude-opus-5-6', 'msg_est', '{}', ?, 0)", uuid, Date.now(), usage);
+    }
+    recomputeTokens(srv.ctx, 'est-1');
+    const s = await web.get<SessionDetail>('/api/sessions/est-1');
+    expect(s.costUsd).toBeCloseTo(0.004 + 0.18 + 0.04 + 0.05 + 0.24, 6);
+    expect(s.contextPct).toBe(25);
   });
 });
 

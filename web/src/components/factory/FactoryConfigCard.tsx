@@ -100,7 +100,7 @@ export function FactoryConfigCard() {
           </Field>
           {badRounds && <div className="text-waiting">Gate rounds is a whole number, at least 1.</div>}
           {badHours && <div className="text-waiting">The archive delay is 0 or more hours.</div>}
-          {badModel && <div className="text-waiting">A model name is letters, digits and . : [ ] - (opus, sonnet, claude-opus-5-5).</div>}
+          {badModel && <div className="text-waiting">A model name is letters, digits and . : [ ] - (opus, sonnet, claude-opus-5-6).</div>}
           {badSpace && <div className="text-waiting">Name the herdr space, for example {'{project}'}.</div>}
           <SaveButton testId="fc-save" pending={save.isPending} error={save.error as Error | null} disabled={badRounds || badHours || badModel || badSpace} onSave={() => save.mutate()} />
         </>

@@ -3,6 +3,7 @@ import type { Ctx } from '../context.ts';
 import type { HookEnvelope, HookInput, SessionSource, SessionStatus } from '../../shared/types.ts';
 import { redactHookEvent, redactTranscriptLine, redactValue } from '../../shared/redact.ts';
 import { diffLines, diffStats, unifiedDiff } from '../../shared/diff.ts';
+import { contextWindow, estimateCost } from './models.ts';
 import { nextStatus } from './status.ts';
 import { parseTranscriptLine } from './transcript.ts';
 import { supersedeOnEvent } from '../control/pending.ts';
@@ -196,19 +197,6 @@ function parseRemote(url: string | undefined): { owner: string; repo: string } |
   if (!url) return null;
   const m = /github\.com[:/]([\w.-]+)\/([\w.-]+?)(?:\.git)?$/.exec(url.trim());
   return m ? { owner: m[1], repo: m[2] } : null;
-}
-
-const PRICES: Record<string, [number, number, number, number]> = {
-  // $/MTok: input, output, cache read, cache write (estimates, used only when no authoritative cost exists)
-  opus: [5, 25, 0.5, 6.25],
-  sonnet: [3, 15, 0.3, 3.75],
-  haiku: [1, 5, 0.1, 1.25],
-};
-
-export function estimateCost(model: string | null, t: { input: number; output: number; cacheRead: number; cacheWrite: number }): number {
-  const fam = model ? Object.keys(PRICES).find((k) => model.toLowerCase().includes(k)) : undefined;
-  const p = PRICES[fam ?? 'sonnet'];
-  return (t.input * p[0] + t.output * p[1] + t.cacheRead * p[2] + t.cacheWrite * p[3]) / 1e6;
 }
 
 /** BUILDYBOY_JOB_ID, but only if that job was sent to this machine. */
@@ -597,10 +585,11 @@ function closeFromResult(db: Ctx['db'], sid: string, line: string, ts: number) {
 
 export function recomputeTokens(ctx: Ctx, sid: string) {
   const { db } = ctx;
-  const t = db.get<{ i: number; o: number; cr: number; cw: number }>(
-    `SELECT COALESCE(SUM(i),0) i, COALESCE(SUM(o),0) o, COALESCE(SUM(cr),0) cr, COALESCE(SUM(cw),0) cw FROM (
+  const t = db.get<{ i: number; o: number; cr: number; cw: number; cw1h: number }>(
+    `SELECT COALESCE(SUM(i),0) i, COALESCE(SUM(o),0) o, COALESCE(SUM(cr),0) cr, COALESCE(SUM(cw),0) cw, COALESCE(SUM(cw1h),0) cw1h FROM (
        SELECT MAX(COALESCE(json_extract(usage_json,'$.input_tokens'),0)) i, MAX(COALESCE(json_extract(usage_json,'$.output_tokens'),0)) o,
-              MAX(COALESCE(json_extract(usage_json,'$.cache_read_input_tokens'),0)) cr, MAX(COALESCE(json_extract(usage_json,'$.cache_creation_input_tokens'),0)) cw
+              MAX(COALESCE(json_extract(usage_json,'$.cache_read_input_tokens'),0)) cr, MAX(COALESCE(json_extract(usage_json,'$.cache_creation_input_tokens'),0)) cw,
+              MAX(COALESCE(json_extract(usage_json,'$.cache_creation.ephemeral_1h_input_tokens'),0)) cw1h
        FROM messages WHERE session_id = ? AND usage_json IS NOT NULL GROUP BY COALESCE(api_message_id, uuid))`,
     sid,
   )!;
@@ -612,8 +601,7 @@ export function recomputeTokens(ctx: Ctx, sid: string) {
     try {
       const u = JSON.parse(last.usage_json);
       const used = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.output_tokens ?? 0);
-      const windowSize = last.model?.includes('[1m]') ? 1_000_000 : 200_000;
-      ctxPct = Math.min(100, Math.round((used / windowSize) * 1000) / 10);
+      ctxPct = Math.min(100, Math.round((used / contextWindow(last.model, used)) * 1000) / 10);
     } catch {
       // ignore
     }
@@ -624,7 +612,7 @@ export function recomputeTokens(ctx: Ctx, sid: string) {
     t.i, t.o, t.cr, t.cw, ctxPct, sid,
   );
   if (!sess?.cost_source || sess.cost_source === 'estimate') {
-    const est = estimateCost(sess?.model ?? null, { input: t.i, output: t.o, cacheRead: t.cr, cacheWrite: t.cw });
+    const est = estimateCost(sess?.model ?? null, { input: t.i, output: t.o, cacheRead: t.cr, cacheWrite: t.cw, cacheWrite1h: t.cw1h });
     db.run("UPDATE sessions SET cost_usd = ?, cost_source = 'estimate' WHERE id = ?", est, sid);
   }
 }

@@ -24,7 +24,7 @@ If a missing detail would change the result, ask me one focused question (when u
 Use them when they save real time or context. Otherwise, do the work yourself.
 
 - **Good fits:** independent pieces that can run in parallel, wide codebase searches, a fresh-eyes review at the end. **Poor fits:** small tasks and tightly coupled edits.
-- **Pick the cheapest model that can do the job well.** Sonnet 5.5 for well-defined work: searching, mechanical edits, writing tests, following a clear plan. Opus 5.5 for ambiguous design, hard debugging, and the final review.
+- **Pick the cheapest model that can do the job well.** Sonnet 5.6 for well-defined work: searching, mechanical edits, writing tests, following a clear plan. Opus 5.6 for ambiguous design, hard debugging, and the final review.
 - **Brief them fully.** A subagent doesn't see this conversation. Give it the goal, the files, its scope, and exactly what to return.
 - **No overlapping edits.** Two subagents never edit the same files at the same time.
 - **Verify before keeping.** A subagent saying "done" is a claim. Run the checks on its work yourself.

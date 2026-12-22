@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { redactText, redactHookEvent, isEnvFile, redactTranscriptLine, compileRules, MASK } from '../shared/redact.ts';
 import { nextStatus, isStale } from '../server/ingest/status.ts';
 import { parseTranscriptLine } from '../server/ingest/transcript.ts';
+import { contextWindow, estimateCost } from '../server/ingest/models.ts';
 import { diffLines, diffStats, unifiedDiff } from '../shared/diff.ts';
 import { activityFor, toolOutput } from '../server/ingest/derive.ts';
 
@@ -156,6 +157,56 @@ describe('transcript parsing', () => {
     for (const l of lines) expect(parseTranscriptLine(JSON.stringify(l)).message, l.type).toBeUndefined();
     // the version is still picked up like on any other line
     expect(parseTranscriptLine(JSON.stringify(lines[0])).patch?.version).toBe('2.1.319');
+  });
+});
+
+describe('models', () => {
+  const M = 1_000_000;
+  // one million tokens of each kind: the sum of the model's four list prices
+  const all = (model: string | null) => estimateCost(model, { input: M, output: M, cacheRead: M, cacheWrite: M });
+
+  it.each([
+    ['claude-fable-5-2', 8 + 40 + 0.2 + 10],
+    ['claude-fable-5-1', 10 + 50 + 0.25 + 12.5],
+    ['claude-fable-5', 10 + 50 + 1 + 12.5],
+    ['claude-mythos-5-2', 8 + 40 + 0.2 + 10],
+    ['claude-opus-5-6', 4 + 20 + 0.2 + 5],
+    ['claude-opus-5-5', 4 + 20 + 0.2 + 5],
+    ['claude-opus-5', 5 + 25 + 0.5 + 6.25],
+    ['claude-opus-4-8', 5 + 25 + 0.5 + 6.25],
+    ['claude-opus-4-20250514', 15 + 75 + 1.5 + 18.75],
+    ['claude-sonnet-5-6', 2 + 10 + 0.1 + 2.5],
+    ['claude-sonnet-5', 2 + 10 + 0.2 + 2.5],
+    ['claude-sonnet-4-6', 3 + 15 + 0.3 + 3.75],
+    ['claude-haiku-5-5', 0.1 + 0.5 + 0.01 + 0.125],
+    ['claude-haiku-4-5-20251001', 1 + 5 + 0.1 + 1.25],
+  ])('prices %s by its version', (model, want) => expect(all(model)).toBeCloseTo(want, 6));
+
+  it('prices 1-hour cache writes at twice the input price', () => {
+    const t = { input: 0, output: 0, cacheRead: 0, cacheWrite: M };
+    expect(estimateCost('claude-opus-5-6', t)).toBeCloseTo(5, 6);
+    expect(estimateCost('claude-opus-5-6', { ...t, cacheWrite1h: M })).toBeCloseTo(8, 6);
+    expect(estimateCost('claude-opus-5-6', { ...t, cacheWrite1h: M / 2 })).toBeCloseTo(6.5, 6);
+  });
+
+  it('reads display names, provider ids and aliases like the plain id', () => {
+    expect(all('Opus 5.6')).toBe(all('claude-opus-5-6'));
+    expect(all('Opus 4.8')).toBe(all('claude-opus-4-8'));
+    expect(all('us.anthropic.claude-opus-4-8-v1:0')).toBe(all('claude-opus-4-8'));
+    expect(all('claude-sonnet-4-5@20250929')).toBe(all('claude-sonnet-4-6'));
+    expect(all('fable')).toBe(all('claude-fable-5-2'));
+    // no model, or one of another family: the current Sonnet
+    expect(all(null)).toBe(all('claude-sonnet-5-6'));
+    expect(all('<synthetic>')).toBe(all('claude-sonnet-5-6'));
+  });
+
+  it('knows which models run with a 1M window', () => {
+    for (const m of ['claude-opus-5-6', 'Opus 5.6', 'claude-opus-4-7', 'claude-sonnet-5', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-fable-5', 'opus', 'claude-opus-4-6[1m]', 'some-gateway-model', null]) {
+      expect(contextWindow(m), String(m)).toBe(1_000_000);
+    }
+    for (const m of ['claude-opus-4-6', 'claude-sonnet-4-6', 'claude-sonnet-4-5@20250929', 'claude-haiku-4-5-20251001', 'Haiku 4.5']) expect(contextWindow(m), m).toBe(200_000);
+    // a request over 200K proves the 1M variant
+    expect(contextWindow('claude-opus-4-6', 200_001)).toBe(1_000_000);
   });
 });
 

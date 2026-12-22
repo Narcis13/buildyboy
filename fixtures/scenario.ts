@@ -47,7 +47,7 @@ function userLine(ctx: Ctx, sid: string, at: number, text: string) {
 }
 
 function assistantLine(ctx: Ctx, sid: string, at: number, blocks: unknown[], usage = { input_tokens: 1200, output_tokens: 300, cache_read_input_tokens: 18000, cache_creation_input_tokens: 900 }) {
-  line(ctx, sid, at, { type: 'assistant', uuid: uuid(sid), parentUuid: null, isSidechain: false, message: { id: `msg_fx${uuidN}`, model: 'claude-sonnet-5-5', role: 'assistant', content: blocks, usage } });
+  line(ctx, sid, at, { type: 'assistant', uuid: uuid(sid), parentUuid: null, isSidechain: false, message: { id: `msg_fx${uuidN}`, model: 'claude-sonnet-5-6', role: 'assistant', content: blocks, usage } });
 }
 
 function step(ctx: Ctx, at: number, machine: MachineKey, event: HookInput, extra: Partial<HookEnvelope> = {}) {
@@ -103,7 +103,7 @@ function session1(ctx: Ctx) {
   const c = CWD1;
   const b = { session_id: sid, cwd: c, transcript_path: tp(sid) };
   const g0 = git(c, 'feat/rate-limit', 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678');
-  step(ctx, 0, 'A', { ...b, hook_event_name: 'SessionStart', source: 'startup', model: 'claude-sonnet-5-5' }, { git: g0 });
+  step(ctx, 0, 'A', { ...b, hook_event_name: 'SessionStart', source: 'startup', model: 'claude-sonnet-5-6' }, { git: g0 });
   line(ctx, sid, 1, { type: 'ai-title', aiTitle: SESSION_NAMES[S1] });
   const prompt = 'Add rate limiting to the login endpoint (5 attempts per minute per IP) and cover it with tests.';
   step(ctx, 2_000, 'A', { ...b, hook_event_name: 'UserPromptSubmit', prompt });
